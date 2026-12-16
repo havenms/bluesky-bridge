@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,26 +70,47 @@ type BlueskyClient struct {
 	ChatRPC   *xrpc.Client
 
 	stopPolling atomic.Pointer[context.CancelFunc]
+
+	// CommSync: the catch-up pass (commsync_catchup.go). `stopped` is the
+	// first write of Disconnect; no pass or poll starts after it.
+	stopped        atomic.Bool
+	catchUpLock    sync.Mutex
+	catchUpRunning bool
+	catchUpAgain   bool
+	pass           atomic.Pointer[passTracker]
 }
 
 var _ bridgev2.NetworkAPI = (*BlueskyClient)(nil)
 
 func (b *BlueskyClient) Connect(ctx context.Context) {
+	b.stopped.Store(false)
 	b.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 	err := b.refreshToken(ctx)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to refresh token")
-		b.UserLogin.BridgeState.Send(status.BridgeState{
-			StateEvent: status.StateUnknownError,
-			Error:      "bsky-token-refresh-failed",
-		})
+		b.UserLogin.BridgeState.Send(b.tokenErrorState(err))
 		return
 	}
-	err = b.fetchInbox(ctx)
-	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch inbox during startup")
-	}
+	// CommSync: every connect (the start and each reconnect) runs a
+	// catch-up pass from the watermark. It replaces the upstream inbox
+	// fetch, which read the first 20 conversations only.
+	b.requestCatchUp("connect")
 	go b.startPolling()
+}
+
+// tokenErrorState is the bridge state of a failed token refresh. A token
+// that Bluesky refused for good (an app password that was revoked, a
+// refresh token that expired) needs a new sign-in; anything else is
+// retried by the bridge (`unknown_error_auto_reconnect`).
+func (b *BlueskyClient) tokenErrorState(err error) status.BridgeState {
+	switch xrpcErrorName(err) {
+	case "ExpiredToken", "InvalidToken", "AuthenticationRequired", "AccountTakedown", "AccountDeactivated":
+		return status.BridgeState{StateEvent: status.StateBadCredentials, Error: "bsky-token-invalid"}
+	}
+	if code := xrpcStatusOf(err); code == 401 {
+		return status.BridgeState{StateEvent: status.StateBadCredentials, Error: "bsky-token-invalid"}
+	}
+	return status.BridgeState{StateEvent: status.StateUnknownError, Error: "bsky-token-refresh-failed"}
 }
 
 func (b *BlueskyClient) refreshToken(ctx context.Context) error {
@@ -204,6 +226,8 @@ func (b *BlueskyClient) startPolling() {
 	ctx = log.WithContext(ctx)
 	log.Info().Time("next_token_expiry", b.nextAccessTokenExpiry()).Msg("Starting polling")
 	ticker := time.NewTicker(PollInterval)
+	safetyTicker := time.NewTicker(CatchUpSafetyInterval)
+	defer safetyTicker.Stop()
 	expiryTimer := time.NewTimer(time.Until(b.nextAccessTokenExpiry()) - 2*time.Minute)
 	defer func() {
 		ticker.Stop()
@@ -224,18 +248,21 @@ func (b *BlueskyClient) startPolling() {
 		} else if isErroring {
 			isErroring = false
 			b.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+			// CommSync: the poll came back after an error. Whatever the
+			// gap held is read from the watermark.
+			b.requestCatchUp("poll recovered")
 		}
 		select {
+		case <-safetyTicker.C:
+			b.requestCatchUp("safety timer")
+			continue
 		case <-ticker.C:
 		case <-expiryTimer.C:
 			err = b.refreshToken(ctx)
 			if err != nil {
 				log.Err(err).Msg("Failed to refresh token")
 				expiryTimer.Reset(30 * time.Second)
-				b.UserLogin.BridgeState.Send(status.BridgeState{
-					StateEvent: status.StateUnknownError,
-					Error:      "bsky-token-refresh-failed",
-				})
+				b.UserLogin.BridgeState.Send(b.tokenErrorState(err))
 			} else {
 				nextExpiry := b.nextAccessTokenExpiry()
 				log.Debug().Time("next_expiry", nextExpiry).Msg("Refreshed token")
@@ -248,27 +275,61 @@ func (b *BlueskyClient) startPolling() {
 	}
 }
 
+// pollOnce reads the chat log from the saved cursor until it is empty.
+//
+// CommSync: the cursor moves only past events that the bridge handled
+// (portal_event_buffer 0 makes QueueRemoteEvent wait for the handler).
+// An event that failed stops the page; the next poll reads it again,
+// and the message id drops what was already stored. A cursor that
+// Bluesky refuses is dropped, and the catch-up pass reads the gap and
+// sets a new cursor.
 func (b *BlueskyClient) pollOnce(ctx context.Context) error {
 	log := zerolog.Ctx(ctx)
 	meta := b.UserLogin.Metadata.(*UserLoginMetadata)
-	resp, err := chat.ConvoGetLog(ctx, b.ChatRPC, meta.Cursor)
-	if err != nil {
-		return err
-	}
-	for _, log := range resp.Logs {
-		b.HandleEvent(ctx, log)
-	}
-	if resp.Cursor != nil && *resp.Cursor != meta.Cursor {
-		meta.Cursor = *resp.Cursor
-		err = b.UserLogin.Save(ctx)
+	for page := 0; ; page++ {
+		if b.stopped.Load() {
+			return nil
+		}
+		if meta.CursorInvalid {
+			// The catch-up pass sets a new cursor; wait for it.
+			return nil
+		}
+		resp, err := chat.ConvoGetLog(ctx, b.ChatRPC, meta.Cursor)
 		if err != nil {
+			if meta.Cursor != "" && xrpcStatusOf(err) == 400 {
+				log.Warn().Str("error_name", xrpcErrorName(err)).Msg("Bluesky refused the log cursor, catching up from the watermark")
+				meta.Cursor = ""
+				meta.CursorInvalid = true
+				if serr := b.UserLogin.Save(ctx); serr != nil {
+					log.Err(serr).Msg("Failed to save the dropped cursor")
+				}
+				b.requestCatchUp("log cursor refused")
+				return nil
+			}
+			return err
+		}
+		for _, evt := range resp.Logs {
+			if err := b.HandleEvent(ctx, evt); err != nil {
+				return err
+			}
+		}
+		if resp.Cursor == nil || *resp.Cursor == meta.Cursor {
+			return nil
+		}
+		meta.Cursor = *resp.Cursor
+		if err := b.UserLogin.Save(ctx); err != nil {
 			log.Err(err).Msg("Failed to save updated polling cursor")
+			return err
+		}
+		if len(resp.Logs) == 0 {
+			return nil
 		}
 	}
-	return nil
 }
 
 func (b *BlueskyClient) Disconnect() {
+	// CommSync: the stop flag is the first write of a teardown.
+	b.stopped.Store(true)
 	stop := b.stopPolling.Swap(nil)
 	if stop != nil {
 		(*stop)()

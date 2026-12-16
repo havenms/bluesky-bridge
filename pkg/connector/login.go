@@ -20,11 +20,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strings"
+	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/util"
 	"github.com/bluesky-social/indigo/xrpc"
+	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/l10n"
 	"go.mau.fi/util/ptr"
@@ -62,13 +67,9 @@ func (p *PasswordLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error) 
 		Type:   bridgev2.LoginStepTypeUserInput,
 		StepID: "fi.mau.bluesky.password",
 		UserInputParams: &bridgev2.LoginUserInputParams{
+			// CommSync: no server field. The server is found from the
+			// handle (commsyncHostOf).
 			Fields: []bridgev2.LoginInputDataField{{
-				Type:         bridgev2.LoginInputFieldTypeDomain,
-				ID:           "domain",
-				Name:         msgFieldDomainName.Message(),
-				Description:  msgFieldDomainDescription.Message(),
-				DefaultValue: "bsky.social",
-			}, {
 				Type:           bridgev2.LoginInputFieldTypeUsername,
 				ID:             "username",
 				Name:           msgFieldUsernameName.Message(),
@@ -103,18 +104,53 @@ func parseDIDDoc(doc *any) (*identity.Identity, error) {
 }
 
 func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
+	identifier := strings.TrimPrefix(strings.TrimSpace(input["username"]), "@")
+	host := input["domain"]
+	if host == "" {
+		host = commsyncHostOf(ctx, identifier)
+	} else {
+		host = fmt.Sprintf("https://%s", host)
+	}
 	cli := &xrpc.Client{
 		Client:    util.RobustHTTPClient(),
-		Host:      fmt.Sprintf("https://%s", input["domain"]),
+		Host:      host,
 		UserAgent: &mautrix.DefaultUserAgent,
 	}
 	resp, err := atproto.ServerCreateSession(ctx, cli, &atproto.ServerCreateSession_Input{
 		AuthFactorToken: nil,
-		Identifier:      input["username"],
+		Identifier:      identifier,
 		Password:        input["password"],
 	})
 	if err != nil {
+		// CommSync: the error text never holds the password; only the
+		// error name and the status are logged.
+		zerolog.Ctx(ctx).Debug().Str("error_name", xrpcErrorName(err)).Int("status", xrpcStatusOf(err)).Msg("Bluesky refused the sign-in")
+		switch {
+		case xrpcStatusOf(err) == 429:
+			return nil, ErrCommSyncRateLimited
+		case xrpcErrorName(err) == "AuthFactorTokenRequired":
+			// Only a main password asks for an email code. An app
+			// password never does.
+			return nil, ErrCommSyncMainPassword
+		case xrpcStatusOf(err) == 401 || xrpcErrorName(err) == "AuthenticationRequired":
+			// The same step again: the person checks what they typed.
+			step, _ := p.Start(ctx)
+			step.Instructions = l10n.Unlocalized("Incorrect handle or app password")
+			return step, nil
+		}
 		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
+	// CommSync: only an app password with access to direct messages. A
+	// main password, or an app password without that box, is signed out
+	// again at once and never stored.
+	if scopeErr := commsyncCheckScope(resp.AccessJwt); scopeErr != nil {
+		dropCli := &xrpc.Client{Client: cli.Client, Host: cli.Host, UserAgent: cli.UserAgent, Auth: &xrpc.AuthInfo{
+			AccessJwt: resp.RefreshJwt, RefreshJwt: resp.RefreshJwt, Handle: resp.Handle, Did: resp.Did,
+		}}
+		if derr := atproto.ServerDeleteSession(ctx, dropCli); derr != nil {
+			zerolog.Ctx(ctx).Warn().Str("error_name", xrpcErrorName(derr)).Msg("Failed to delete the refused session")
+		}
+		return nil, scopeErr
 	}
 	ident, err := parseDIDDoc(resp.DidDoc)
 	if err != nil {
@@ -151,10 +187,8 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 	ul.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 	go func(ctx context.Context) {
 		bc := ul.Client.(*BlueskyClient)
-		err = bc.fetchInbox(ctx)
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch inbox after login")
-		}
+		// CommSync: the first catch-up pass reads every conversation.
+		bc.requestCatchUp("login")
 		bc.startPolling()
 	}(context.WithoutCancel(ctx))
 	return &bridgev2.LoginStep{
@@ -166,4 +200,65 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 			UserLogin:   ul,
 		},
 	}, nil
+}
+
+// CommSync sign-in errors. The errcodes are the contract with the
+// CommSync server (apps/server/src/providers/bluesky/manifest.ts).
+var (
+	ErrCommSyncMainPassword = bridgev2.RespError{
+		ErrCode:    "FI.MAU.BLUESKY.NOT_APP_PASSWORD",
+		Err:        "Use an app password with access to direct messages, not the account password",
+		StatusCode: http.StatusForbidden,
+	}
+	ErrCommSyncNoDMAccess = bridgev2.RespError{
+		ErrCode:    "FI.MAU.BLUESKY.APP_PASSWORD_NO_DM",
+		Err:        "This app password has no access to direct messages",
+		StatusCode: http.StatusForbidden,
+	}
+	ErrCommSyncRateLimited = bridgev2.RespError{
+		ErrCode:    "FI.MAU.BLUESKY.RATE_LIMITED",
+		Err:        "Bluesky rate limited the sign-in",
+		StatusCode: http.StatusTooManyRequests,
+	}
+)
+
+// commsyncCheckScope reads the scope of a new session's access token.
+// The PDS gives `com.atproto.appPassPrivileged` to an app password with
+// direct-message access, `com.atproto.appPass` to one without, and
+// `com.atproto.access` to the account password. An unknown scope passes;
+// the first chat call then shows whether it works.
+func commsyncCheckScope(accessJwt string) error {
+	tok, err := jwt.Parse([]byte(accessJwt), jwt.WithVerify(false), jwt.WithValidate(false))
+	if err != nil {
+		return nil
+	}
+	raw, ok := tok.Get("scope")
+	if !ok {
+		return nil
+	}
+	switch raw {
+	case "com.atproto.access":
+		return ErrCommSyncMainPassword
+	case "com.atproto.appPass":
+		return ErrCommSyncNoDMAccess
+	}
+	return nil
+}
+
+// commsyncHostOf is the PDS of a handle, or the bsky.social entryway for
+// an email address or a handle that does not resolve. The entryway signs
+// in every account that Bluesky hosts.
+func commsyncHostOf(ctx context.Context, identifier string) string {
+	const entryway = "https://bsky.social"
+	handle, err := syntax.ParseHandle(identifier)
+	if err != nil {
+		return entryway
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ident, err := identity.DefaultDirectory().LookupHandle(lookupCtx, handle)
+	if err != nil || ident == nil || ident.PDSEndpoint() == "" {
+		return entryway
+	}
+	return ident.PDSEndpoint()
 }

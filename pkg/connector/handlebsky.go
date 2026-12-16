@@ -29,22 +29,27 @@ import (
 	"maunium.net/go/mautrix/event"
 )
 
-func (b *BlueskyClient) HandleEvent(ctx context.Context, evt *chat.ConvoGetLog_Output_Logs_Elem) {
-	zerolog.Ctx(ctx).Trace().Any("evt", evt).Msg("Received event")
+// HandleEvent handles one log entry. CommSync: it returns an error when
+// the bridge did not store the message, so the poll keeps its cursor.
+// The event itself is never logged: it holds message text.
+func (b *BlueskyClient) HandleEvent(ctx context.Context, evt *chat.ConvoGetLog_Output_Logs_Elem) error {
 	switch {
 	case evt.ConvoDefs_LogCreateMessage != nil:
-		b.HandleNewMessage(ctx, evt.ConvoDefs_LogCreateMessage)
+		return b.HandleNewMessage(ctx, evt.ConvoDefs_LogCreateMessage)
 	default:
+		return nil
 	}
 }
 
-func (b *BlueskyClient) HandleNewMessage(ctx context.Context, evt *chat.ConvoDefs_LogCreateMessage) {
+func (b *BlueskyClient) HandleNewMessage(ctx context.Context, evt *chat.ConvoDefs_LogCreateMessage) error {
 	sender, sentAt, msgID, msgData, err := b.parseMessageDetails(evt.Message.ConvoDefs_MessageView, evt.Message.ConvoDefs_DeletedMessageView)
 	if err != nil {
+		// A message Bluesky sent in a shape we cannot read is skipped;
+		// reading it again would fail the same way.
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to parse message details")
-		return
+		return nil
 	}
-	b.UserLogin.QueueRemoteEvent(&simplevent.Message[any]{
+	res := b.UserLogin.QueueRemoteEvent(&simplevent.Message[any]{
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventMessage,
 			LogContext: func(c zerolog.Context) zerolog.Context {
@@ -64,6 +69,10 @@ func (b *BlueskyClient) HandleNewMessage(ctx context.Context, evt *chat.ConvoDef
 		ID:                 makeMessageID(makePortalID(evt.ConvoId), msgID),
 		ConvertMessageFunc: convertMessage,
 	})
+	if !res.Success && !res.Ignored {
+		return fmt.Errorf("message %s not stored: %w", msgID, resultErr(res))
+	}
+	return nil
 }
 
 func (b *BlueskyClient) parseMessageDetails(
@@ -105,7 +114,7 @@ func convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev
 				Type: event.EventMessage,
 				Content: &event.MessageEventContent{
 					MsgType: event.MsgText,
-					Body:    typedData.Text,
+					Body:    commsyncBodyOf(typedData),
 				},
 			}},
 		}, nil
@@ -130,4 +139,22 @@ func convertMessage(ctx context.Context, portal *bridgev2.Portal, intent bridgev
 			}},
 		}, nil
 	}
+}
+
+// commsyncBodyOf is the text of a message with its links written out and
+// the link of a shared post on its own line.
+//
+// CommSync: a Bluesky client may shorten a link in the text and keep the
+// full address in a link facet; the full address replaces the short one.
+// A Bluesky direct message carries no file: its only embed is a shared
+// post (app.bsky.embed.record), which becomes its bsky.app link.
+func commsyncBodyOf(msg *chat.ConvoDefs_MessageView) string {
+	text := expandLinkFacets(msg.Text, msg.Facets)
+	if link := embeddedPostLink(msg); link != "" {
+		if text == "" {
+			return link
+		}
+		return text + "\n" + link
+	}
+	return text
 }

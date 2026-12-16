@@ -37,4 +37,11 @@ type UserLoginMetadata struct {
 	Auth   *xrpc.AuthInfo `json:"auth"`
 	Host   string         `json:"host"`
 	Cursor string         `json:"cursor"`
+
+	// CommSync: the start time (Unix ms) of the last full, successful
+	// catch-up pass (commsync_catchup.go). Zero: no pass finished yet.
+	Watermark int64 `json:"commsync_watermark_ms,omitempty"`
+	// CommSync: Bluesky refused Cursor. The poll waits until a catch-up
+	// pass sets a new one.
+	CursorInvalid bool `json:"commsync_cursor_invalid,omitempty"`
 }
