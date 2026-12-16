@@ -68,7 +68,7 @@ const listPageSize = 100
 
 // pagePause paces two page requests of one pass. Bluesky limits a
 // session that reads fast; a pass never stops early, it only waits.
-const pagePause = 250 * time.Millisecond
+var pagePause = 250 * time.Millisecond
 
 // passTracker counts the forward backfills that a pass started and the
 // ones that finished. A pass succeeds only when the two counts match and
@@ -148,46 +148,27 @@ func (b *BlueskyClient) catchUpOnce(ctx context.Context, reason string) error {
 	b.pass.Store(tracker)
 	defer b.pass.CompareAndSwap(tracker, nil)
 
-	var cursor, maxRev string
-	resynced := 0
-	for page := 0; ; page++ {
-		if b.stopped.Load() {
-			return errors.New("stopped")
-		}
-		var resp *chat.ConvoListConvos_Output
-		err := withRetry(ctx, func() (err error) {
+	list := func(cursor string) (resp *chat.ConvoListConvos_Output, err error) {
+		err = withRetry(ctx, func() (err error) {
 			resp, err = chat.ConvoListConvos(ctx, b.ChatRPC, cursor, listPageSize, "", "")
 			return
 		})
-		if err != nil {
-			return fmt.Errorf("list conversations: %w", err)
+		return
+	}
+	changed, maxRev, err := changedConvosSince(ctx, list, since, b.stopped.Load)
+	if err != nil {
+		return err
+	}
+	resynced := 0
+	for _, convo := range changed {
+		if b.stopped.Load() {
+			return errors.New("stopped")
 		}
-		pageIsOld := len(resp.Convos) > 0
-		for _, convo := range resp.Convos {
-			if convo.Rev > maxRev {
-				maxRev = convo.Rev
-			}
-			last := lastActivityOf(convo)
-			if !since.IsZero() && !last.IsZero() && last.Before(since) {
-				continue
-			}
-			pageIsOld = false
-			res := b.UserLogin.QueueRemoteEvent(b.chatResyncOf(ctx, convo, last))
-			if !res.Success && !res.Ignored {
-				return fmt.Errorf("resync conversation: %w", resultErr(res))
-			}
-			resynced++
+		res := b.UserLogin.QueueRemoteEvent(b.chatResyncOf(ctx, convo, lastActivityOf(convo)))
+		if !res.Success && !res.Ignored {
+			return fmt.Errorf("resync conversation: %w", resultErr(res))
 		}
-		if since.IsZero() {
-			pageIsOld = false
-		}
-		if pageIsOld || resp.Cursor == nil || *resp.Cursor == "" || *resp.Cursor == cursor {
-			break
-		}
-		cursor = *resp.Cursor
-		if err := sleepCtx(ctx, pagePause); err != nil {
-			return err
-		}
+		resynced++
 	}
 	if tracker.failed.Load() || tracker.started.Load() != tracker.finished.Load() {
 		return fmt.Errorf("a conversation backfill did not finish (%d of %d)",
@@ -298,4 +279,47 @@ func xrpcStatusOf(err error) int {
 		return xerr.StatusCode
 	}
 	return 0
+}
+
+// changedConvosSince pages the conversation list until a whole page is
+// older than `since` (all of it when `since` is zero), and returns every
+// conversation whose last message is at or after `since`, or that shows
+// no last message. It also returns the newest conversation rev it saw.
+// It never stops early: only a failed request or a stop ends it.
+func changedConvosSince(
+	ctx context.Context,
+	list func(cursor string) (*chat.ConvoListConvos_Output, error),
+	since time.Time,
+	stopped func() bool,
+) ([]*chat.ConvoDefs_ConvoView, string, error) {
+	var changed []*chat.ConvoDefs_ConvoView
+	var cursor, maxRev string
+	for {
+		if stopped() {
+			return nil, "", errors.New("stopped")
+		}
+		resp, err := list(cursor)
+		if err != nil {
+			return nil, "", fmt.Errorf("list conversations: %w", err)
+		}
+		pageIsOld := !since.IsZero() && len(resp.Convos) > 0
+		for _, convo := range resp.Convos {
+			if convo.Rev > maxRev {
+				maxRev = convo.Rev
+			}
+			last := lastActivityOf(convo)
+			if !since.IsZero() && !last.IsZero() && last.Before(since) {
+				continue
+			}
+			pageIsOld = false
+			changed = append(changed, convo)
+		}
+		if pageIsOld || resp.Cursor == nil || *resp.Cursor == "" || *resp.Cursor == cursor {
+			return changed, maxRev, nil
+		}
+		cursor = *resp.Cursor
+		if err := sleepCtx(ctx, pagePause); err != nil {
+			return nil, "", err
+		}
+	}
 }

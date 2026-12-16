@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/chat"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 )
@@ -69,56 +70,46 @@ func (b *BlueskyClient) fetchForward(ctx context.Context, params bridgev2.FetchM
 	if meta, ok := b.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.Watermark > 0 {
 		since = time.UnixMilli(meta.Watermark).Add(-watermarkSkew)
 	}
-	var collected []*bridgev2.BackfillMessage
-	cursor := ""
-	reachedAnchor := false
-	for !reachedAnchor {
-		var page *chat.ConvoGetMessages_Output
-		err := withRetry(ctx, func() (err error) {
+	get := func(cursor string) (page *chat.ConvoGetMessages_Output, err error) {
+		err = withRetry(ctx, func() (err error) {
 			page, err = chat.ConvoGetMessages(ctx, b.ChatRPC, convoID, cursor, listPageSize)
 			return
 		})
+		return
+	}
+	var anchorTS time.Time
+	if params.AnchorMessage != nil {
+		anchorTS = params.AnchorMessage.Timestamp
+	}
+	views, err := messagesBackTo(ctx, get, pageStop{
+		anchorID:  anchorID,
+		anchorTS:  anchorTS,
+		hasAnchor: params.AnchorMessage != nil,
+		since:     since,
+		count:     params.Count,
+	})
+	if err != nil {
+		return nil, err
+	}
+	collected := make([]*bridgev2.BackfillMessage, 0, len(views))
+	for _, msg := range views {
+		sender, sentAt, msgID, msgData, err := b.parseMessageDetails(msg.ConvoDefs_MessageView, msg.ConvoDefs_DeletedMessageView)
 		if err != nil {
-			return nil, err
+			log.Err(err).Msg("Failed to parse message details")
+			continue
 		}
-		for _, msg := range page.Messages {
-			sender, sentAt, msgID, msgData, err := b.parseMessageDetails(msg.ConvoDefs_MessageView, msg.ConvoDefs_DeletedMessageView)
-			if err != nil {
-				log.Err(err).Msg("Failed to parse message details")
-				continue
-			}
-			if params.AnchorMessage != nil && (msgID == anchorID || sentAt.Before(params.AnchorMessage.Timestamp)) {
-				reachedAnchor = true
-				break
-			}
-			data, err := convertMessage(ctx, params.Portal, params.Portal.Bridge.Bot, msgData)
-			if err != nil {
-				log.Err(err).Msg("Failed to convert message")
-				continue
-			}
-			collected = append(collected, &bridgev2.BackfillMessage{
-				ConvertedMessage: data,
-				Sender:           sender,
-				ID:               makeMessageID(params.Portal.ID, msgID),
-				Timestamp:        sentAt,
-				StreamOrder:      sentAt.UnixMilli(),
-			})
-			// A conversation with no stored message: at least Count
-			// messages, and every message since the watermark. So a
-			// conversation that began during a gap comes in whole.
-			if params.AnchorMessage == nil && params.Count > 0 && len(collected) >= params.Count &&
-				(since.IsZero() || sentAt.Before(since)) {
-				reachedAnchor = true
-				break
-			}
+		data, err := convertMessage(ctx, params.Portal, params.Portal.Bridge.Bot, msgData)
+		if err != nil {
+			log.Err(err).Msg("Failed to convert message")
+			continue
 		}
-		if reachedAnchor || page.Cursor == nil || *page.Cursor == "" || *page.Cursor == cursor || len(page.Messages) == 0 {
-			break
-		}
-		cursor = *page.Cursor
-		if err := sleepCtx(ctx, pagePause); err != nil {
-			return nil, err
-		}
+		collected = append(collected, &bridgev2.BackfillMessage{
+			ConvertedMessage: data,
+			Sender:           sender,
+			ID:               makeMessageID(params.Portal.ID, msgID),
+			Timestamp:        sentAt,
+			StreamOrder:      sentAt.UnixMilli(),
+		})
 	}
 	slices.Reverse(collected)
 	chatInfo, ok := params.BundledData.(*chat.ConvoDefs_ConvoView)
@@ -130,4 +121,65 @@ func (b *BlueskyClient) fetchForward(ctx context.Context, params bridgev2.FetchM
 		// the database already holds, by id.
 		AggressiveDeduplication: true,
 	}, nil
+}
+
+// pageStop says where messagesBackTo stops.
+type pageStop struct {
+	// The newest message the bridge holds, when it holds one.
+	hasAnchor bool
+	anchorID  string
+	anchorTS  time.Time
+	// With no anchor: at least count messages, and every message at or
+	// after since (the login's watermark, minus the skew).
+	since time.Time
+	count int
+}
+
+// messagesBackTo pages a conversation (newest first) and returns its
+// messages newest first, back to the stop. With an anchor it stops at
+// the anchor's id, or at the first message older than the anchor, with
+// no cap. It never stops early otherwise: only a failed request ends it.
+func messagesBackTo(
+	ctx context.Context,
+	get func(cursor string) (*chat.ConvoGetMessages_Output, error),
+	stop pageStop,
+) ([]*chat.ConvoGetMessages_Output_Messages_Elem, error) {
+	var out []*chat.ConvoGetMessages_Output_Messages_Elem
+	cursor := ""
+	for {
+		page, err := get(cursor)
+		if err != nil {
+			return nil, err
+		}
+		for _, msg := range page.Messages {
+			id, sentAt := messageIDAndTime(msg)
+			if stop.hasAnchor && (id == stop.anchorID || (!sentAt.IsZero() && sentAt.Before(stop.anchorTS))) {
+				return out, nil
+			}
+			out = append(out, msg)
+			if !stop.hasAnchor && stop.count > 0 && len(out) >= stop.count &&
+				(stop.since.IsZero() || (!sentAt.IsZero() && sentAt.Before(stop.since))) {
+				return out, nil
+			}
+		}
+		if page.Cursor == nil || *page.Cursor == "" || *page.Cursor == cursor || len(page.Messages) == 0 {
+			return out, nil
+		}
+		cursor = *page.Cursor
+		if err := sleepCtx(ctx, pagePause); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func messageIDAndTime(msg *chat.ConvoGetMessages_Output_Messages_Elem) (string, time.Time) {
+	var id, sentAt string
+	switch {
+	case msg.ConvoDefs_MessageView != nil:
+		id, sentAt = msg.ConvoDefs_MessageView.Id, msg.ConvoDefs_MessageView.SentAt
+	case msg.ConvoDefs_DeletedMessageView != nil:
+		id, sentAt = msg.ConvoDefs_DeletedMessageView.Id, msg.ConvoDefs_DeletedMessageView.SentAt
+	}
+	ts, _ := syntax.ParseDatetimeTime(sentAt)
+	return id, ts
 }
