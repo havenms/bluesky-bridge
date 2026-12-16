@@ -26,12 +26,22 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
+// CommSync: a login id has the same form as the user id of the same
+// account ("plc-<id>"), so the login's own ghost is the ghost of its
+// login id. The CommSync server reads a room's members that way.
 func makeUserLoginID(did string) networkid.UserLoginID {
-	return networkid.UserLoginID(did)
+	rest, ok := strings.CutPrefix(did, "did:")
+	if !ok {
+		return networkid.UserLoginID(did)
+	}
+	return networkid.UserLoginID(strings.Replace(rest, ":", "-", 1))
 }
 
 func parseUserLoginID(id networkid.UserLoginID) string {
-	return string(id)
+	if strings.HasPrefix(string(id), "did:") {
+		return string(id)
+	}
+	return string(parseUserID(networkid.UserID(id)))
 }
 
 func makeUserIDFromString(rawDID string) (networkid.UserID, error) {
@@ -96,4 +106,8 @@ func (b *BlueskyClient) makePortalKey(chatID string) networkid.PortalKey {
 		// Bluesky only supports DMs currently, so always use a receiver
 		Receiver: b.UserLogin.ID,
 	}
+}
+
+func makeUserIDFromParts(id string) networkid.UserID {
+	return networkid.UserID(id)
 }

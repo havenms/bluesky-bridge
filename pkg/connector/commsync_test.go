@@ -58,3 +58,18 @@ func TestEmbeddedPostLink(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestLoginIDMatchesGhostID(t *testing.T) {
+	did := "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+	login := makeUserLoginID(did)
+	user, err := makeUserIDFromString(did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(login) != string(user) || string(login) != "plc-ewvi7nxzyoun6zhxrhs64oiz" {
+		t.Fatalf("login %q, user %q", login, user)
+	}
+	if parseUserLoginID(login) != did {
+		t.Fatalf("round trip gave %q", parseUserLoginID(login))
+	}
+}
