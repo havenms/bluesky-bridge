@@ -22,13 +22,71 @@ import (
 	"strings"
 
 	"github.com/bluesky-social/indigo/api/atproto"
+	appbsky "github.com/bluesky-social/indigo/api/bsky"
 	"github.com/bluesky-social/indigo/api/chat"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
 )
 
-var _ bridgev2.IdentifierResolvingNetworkAPI = (*BlueskyClient)(nil)
+var (
+	_ bridgev2.IdentifierResolvingNetworkAPI = (*BlueskyClient)(nil)
+	_ bridgev2.UserSearchingNetworkAPI       = (*BlueskyClient)(nil)
+)
+
+// searchLimit is the most people one search returns.
+const searchLimit = 10
+
+// SearchUsers finds people by name or handle with Bluesky's typeahead
+// (app.bsky.actor.searchActorsTypeahead), the search of the Bluesky app's
+// new-chat screen. A handle or a DID resolves the one person first.
+func (b *BlueskyClient) SearchUsers(ctx context.Context, query string) ([]*bridgev2.ResolveIdentifierResponse, error) {
+	q := strings.TrimPrefix(strings.TrimSpace(query), "@")
+	if q == "" {
+		return nil, nil
+	}
+	var out []*bridgev2.ResolveIdentifierResponse
+	seen := map[string]bool{}
+	if exact, err := b.ResolveIdentifier(ctx, q, false); err == nil && exact != nil {
+		out = append(out, exact)
+		seen[string(exact.UserID)] = true
+	}
+	var found *appbsky.ActorSearchActorsTypeahead_Output
+	err := withRetry(ctx, func() (err error) {
+		found, err = appbsky.ActorSearchActorsTypeahead(ctx, b.XRPC, searchLimit, q, "")
+		return
+	})
+	if err != nil {
+		if len(out) > 0 {
+			return out, nil
+		}
+		return nil, fmt.Errorf("search failed: %w", err)
+	}
+	for _, actor := range found.Actors {
+		userID, err := makeUserIDFromString(actor.Did)
+		if err != nil || seen[string(userID)] {
+			continue
+		}
+		seen[string(userID)] = true
+		ghost, err := b.Main.Bridge.GetGhostByID(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get ghost: %w", err)
+		}
+		out = append(out, &bridgev2.ResolveIdentifierResponse{
+			Ghost:  ghost,
+			UserID: userID,
+			UserInfo: &bridgev2.UserInfo{
+				Identifiers: []string{actor.Did, fmt.Sprintf("bluesky:%s", actor.Handle)},
+				Name:        ptr.Ptr(b.Main.Config.FormatDisplayname(ptr.Val(actor.DisplayName), actor.Handle, actor.Did)),
+				Avatar:      b.wrapAvatar(ptr.Val(actor.Avatar)),
+			},
+		})
+		if len(out) >= searchLimit {
+			break
+		}
+	}
+	return out, nil
+}
 
 // ResolveIdentifier finds a person by handle ("hana.bsky.social", with or
 // without "@"), by DID, or by the user id of a ghost ("plc-<id>").
