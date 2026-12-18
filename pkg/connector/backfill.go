@@ -36,25 +36,26 @@ var _ bridgev2.BackfillingNetworkAPI = (*BlueskyClient)(nil)
 // the anchor, the newest message the bridge already holds, with no cap.
 // With no anchor (a new conversation) it reads up to params.Count
 // messages (backfill.max_initial_messages). A catch-up pass counts each
-// call and its completion (passTracker): a call that fails or never
-// completes keeps the watermark where it was.
+// call and its completion per conversation (passTracker): a call that
+// fails or never completes keeps that conversation for the next pass.
 func (b *BlueskyClient) FetchMessages(ctx context.Context, params bridgev2.FetchMessagesParams) (*bridgev2.FetchMessagesResponse, error) {
 	if !params.Forward {
 		return nil, fmt.Errorf("backward backfill is not yet supported")
 	}
+	convoID := parsePortalID(params.Portal.ID)
 	tracker := b.pass.Load()
 	if tracker != nil {
-		tracker.started.Add(1)
+		tracker.start(convoID)
 	}
 	resp, err := b.fetchForward(ctx, params)
 	if err != nil {
 		if tracker != nil {
-			tracker.failed.Store(true)
+			tracker.fail(convoID, err)
 		}
 		return nil, err
 	}
 	if tracker != nil {
-		resp.CompleteCallback = func() { tracker.finished.Add(1) }
+		resp.CompleteCallback = func() { tracker.finish(convoID) }
 	}
 	return resp, nil
 }
@@ -67,9 +68,11 @@ func (b *BlueskyClient) fetchForward(ctx context.Context, params bridgev2.FetchM
 		_, anchorID = parseMessageID(params.AnchorMessage.ID)
 	}
 	var since time.Time
-	if meta, ok := b.UserLogin.Metadata.(*UserLoginMetadata); ok && meta.Watermark > 0 {
-		since = time.UnixMilli(meta.Watermark).Add(-watermarkSkew)
-	}
+	b.withMeta(func(meta *UserLoginMetadata) {
+		if meta.Watermark > 0 {
+			since = time.UnixMilli(meta.Watermark).Add(-watermarkSkew)
+		}
+	})
 	get := func(cursor string) (page *chat.ConvoGetMessages_Output, err error) {
 		err = withRetry(ctx, func() (err error) {
 			page, err = chat.ConvoGetMessages(ctx, b.ChatRPC, convoID, cursor, listPageSize)

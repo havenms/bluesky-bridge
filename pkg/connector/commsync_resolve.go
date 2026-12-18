@@ -45,22 +45,34 @@ func (b *BlueskyClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 	if q == "" {
 		return nil, nil
 	}
-	var out []*bridgev2.ResolveIdentifierResponse
-	seen := map[string]bool{}
-	if exact, err := b.ResolveIdentifier(ctx, q, false); err == nil && exact != nil {
-		out = append(out, exact)
-		seen[string(exact.UserID)] = true
+	// The exact hit carries no profile, and a ghost the bridge has not met
+	// has no name. Read the profile, so the top result shows the name,
+	// handle, and picture, never a bare id. When the profile read fails,
+	// the typeahead entry of the same person, which carries the profile,
+	// takes the top place instead.
+	exact, err := b.ResolveIdentifier(ctx, q, false)
+	if err != nil {
+		exact = nil
+	}
+	if exact != nil {
+		exact.UserInfo = b.profileInfoOf(ctx, string(parseUserID(exact.UserID)))
 	}
 	var found *appbsky.ActorSearchActorsTypeahead_Output
-	err := withRetry(ctx, func() (err error) {
+	err = withRetry(ctx, func() (err error) {
 		found, err = appbsky.ActorSearchActorsTypeahead(ctx, b.XRPC, searchLimit, q, "")
 		return
 	})
 	if err != nil {
-		if len(out) > 0 {
-			return out, nil
+		if exact != nil {
+			return []*bridgev2.ResolveIdentifierResponse{exact}, nil
 		}
 		return nil, fmt.Errorf("search failed: %w", err)
+	}
+	var out []*bridgev2.ResolveIdentifierResponse
+	seen := map[string]bool{}
+	if exact != nil && exact.UserInfo != nil {
+		out = append(out, exact)
+		seen[string(exact.UserID)] = true
 	}
 	for _, actor := range found.Actors {
 		userID, err := makeUserIDFromString(actor.Did)
@@ -72,7 +84,7 @@ func (b *BlueskyClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 		if err != nil {
 			return nil, fmt.Errorf("failed to get ghost: %w", err)
 		}
-		out = append(out, &bridgev2.ResolveIdentifierResponse{
+		hit := &bridgev2.ResolveIdentifierResponse{
 			Ghost:  ghost,
 			UserID: userID,
 			UserInfo: &bridgev2.UserInfo{
@@ -80,12 +92,40 @@ func (b *BlueskyClient) SearchUsers(ctx context.Context, query string) ([]*bridg
 				Name:        ptr.Ptr(b.Main.Config.FormatDisplayname(ptr.Val(actor.DisplayName), actor.Handle, actor.Did)),
 				Avatar:      b.wrapAvatar(ptr.Val(actor.Avatar)),
 			},
-		})
+		}
+		if exact != nil && userID == exact.UserID {
+			// The exact person, with the profile the typeahead gave: first.
+			out = append([]*bridgev2.ResolveIdentifierResponse{hit}, out...)
+		} else {
+			out = append(out, hit)
+		}
 		if len(out) >= searchLimit {
 			break
 		}
 	}
+	if exact != nil && !seen[string(exact.UserID)] {
+		// No profile anywhere: the exact hit still comes first.
+		out = append([]*bridgev2.ResolveIdentifierResponse{exact}, out...)
+	}
 	return out, nil
+}
+
+// profileInfoOf is the public profile of one DID as bridge user info, or
+// nil when Bluesky did not answer.
+func (b *BlueskyClient) profileInfoOf(ctx context.Context, did string) *bridgev2.UserInfo {
+	var prof *appbsky.ActorDefs_ProfileViewDetailed
+	err := withRetry(ctx, func() (err error) {
+		prof, err = appbsky.ActorGetProfile(ctx, b.XRPC, did)
+		return
+	})
+	if err != nil || prof == nil {
+		return nil
+	}
+	return &bridgev2.UserInfo{
+		Identifiers: []string{prof.Did, fmt.Sprintf("bluesky:%s", prof.Handle)},
+		Name:        ptr.Ptr(b.Main.Config.FormatDisplayname(ptr.Val(prof.DisplayName), prof.Handle, prof.Did)),
+		Avatar:      b.wrapAvatar(ptr.Val(prof.Avatar)),
+	}
 }
 
 // ResolveIdentifier finds a person by handle ("hana.bsky.social", with or

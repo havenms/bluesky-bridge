@@ -19,6 +19,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,7 +27,6 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/api/chat"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/rs/zerolog"
@@ -39,10 +39,26 @@ import (
 
 func (b *BlueskyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserLogin) error {
 	meta := login.Metadata.(*UserLoginMetadata)
+	// CommSync: the clients keep a COPY of the session, which nothing
+	// writes after this. The session transport puts the current token and
+	// PDS on each request (commsync_net.go), and dials public addresses
+	// only.
+	var auth *xrpc.AuthInfo
+	var access string
+	if meta.Auth != nil {
+		authCopy := *meta.Auth
+		auth = &authCopy
+		access = authCopy.AccessJwt
+	}
+	session := newCommSyncSession(meta.Host, access)
+	host := commsyncPDSOf(meta.Host)
+	if host == "" {
+		host = commsyncEntryway
+	}
 	x := &xrpc.Client{
-		Client:    util.RobustHTTPClient(),
-		Host:      meta.Host,
-		Auth:      meta.Auth,
+		Client:    &http.Client{Transport: session, Timeout: 30 * time.Second},
+		Host:      host,
+		Auth:      auth,
 		UserAgent: &mautrix.DefaultUserAgent,
 	}
 	chatX := &xrpc.Client{
@@ -59,6 +75,7 @@ func (b *BlueskyConnector) LoadUserLogin(ctx context.Context, login *bridgev2.Us
 		Main:      b,
 		XRPC:      x,
 		ChatRPC:   chatX,
+		session:   session,
 	}
 	return nil
 }
@@ -71,13 +88,30 @@ type BlueskyClient struct {
 
 	stopPolling atomic.Pointer[context.CancelFunc]
 
+	// CommSync: the current access token and PDS of the clients
+	// (commsync_net.go).
+	session *commsyncSession
+	// CommSync: metaLock guards every read and write of the login
+	// metadata and its Save. The poll, the catch-up pass, the backfills,
+	// and the token refresh run on different goroutines.
+	metaLock sync.Mutex
+
 	// CommSync: the catch-up pass (commsync_catchup.go). `stopped` is the
 	// first write of Disconnect; no pass or poll starts after it.
 	stopped        atomic.Bool
 	catchUpLock    sync.Mutex
 	catchUpRunning bool
 	catchUpAgain   bool
-	pass           atomic.Pointer[passTracker]
+	// catchUpRetry is the one timer of a retry after a pass that kept
+	// conversations (catchUpLock). Disconnect stops it.
+	catchUpRetry *time.Timer
+	// catchUpFailures counts, per conversation, the passes in a row that
+	// failed for that conversation. Only the running pass reads or writes
+	// it; one pass runs at a time.
+	catchUpFailures map[string]int
+	pass            atomic.Pointer[passTracker]
+	// logGuard counts the polls in a row that failed at the same log event.
+	logGuard logEventGuard
 }
 
 var _ bridgev2.NetworkAPI = (*BlueskyClient)(nil)
@@ -116,15 +150,31 @@ func (b *BlueskyClient) tokenErrorState(err error) status.BridgeState {
 func (b *BlueskyClient) refreshToken(ctx context.Context) error {
 	// The client is dumb and doesn't know how to use the refresh token itself,
 	// so make a new client that has the refresh token in the access token slot.
+	// CommSync: the refresh reads the session under metaLock, and uses a
+	// client of its own: the session transport of the login clients would
+	// put the access token in place of the refresh token.
+	var current xrpc.AuthInfo
+	var host string
+	b.withMeta(func(meta *UserLoginMetadata) {
+		if meta.Auth != nil {
+			current = *meta.Auth
+		}
+		host = meta.Host
+	})
+	if pds := commsyncPDSOf(host); pds != "" {
+		host = pds
+	} else {
+		host = commsyncEntryway
+	}
 	refreshClient := &xrpc.Client{
-		Client: b.XRPC.Client,
+		Client: commsyncPublicClient(),
 		Auth: &xrpc.AuthInfo{
-			AccessJwt:  b.XRPC.Auth.RefreshJwt,
-			RefreshJwt: b.XRPC.Auth.RefreshJwt,
-			Handle:     b.XRPC.Auth.Handle,
-			Did:        b.XRPC.Auth.Did,
+			AccessJwt:  current.RefreshJwt,
+			RefreshJwt: current.RefreshJwt,
+			Handle:     current.Handle,
+			Did:        current.Did,
 		},
-		Host:      b.XRPC.Host,
+		Host:      host,
 		UserAgent: b.XRPC.UserAgent,
 		Headers:   b.XRPC.Headers,
 	}
@@ -133,50 +183,78 @@ func (b *BlueskyClient) refreshToken(ctx context.Context) error {
 		return err
 	}
 	// TODO check account status in response
-	meta := b.UserLogin.Metadata.(*UserLoginMetadata)
-	if resp.Did != meta.Auth.Did {
-		return fmt.Errorf("DID changed from %s to %s", meta.Auth.Did, resp.Did)
+	if resp.Did != current.Did {
+		return fmt.Errorf("DID changed from %s to %s", current.Did, resp.Did)
 	}
-	meta.Auth.RefreshJwt = resp.RefreshJwt
-	meta.Auth.AccessJwt = resp.AccessJwt
 	log := zerolog.Ctx(ctx)
-	if resp.Handle != meta.Auth.Handle {
-		log.Debug().
-			Str("old_handle", meta.Auth.Handle).
-			Str("new_handle", resp.Handle).
-			Msg("Handle changed")
-		meta.Auth.Handle = resp.Handle
-		b.UserLogin.RemoteName = resp.Handle
-		b.UserLogin.RemoteProfile.Username = resp.Handle
-	}
+	newHost := ""
 	if resp.DidDoc != nil {
 		ident, err := parseDIDDoc(resp.DidDoc)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to parse DID doc")
 		} else if ident != nil {
-			pdsEndpoint := ident.PDSEndpoint()
-			if pdsEndpoint != "" && meta.Host != pdsEndpoint {
-				log.Debug().
-					Str("old_pds", meta.Host).
-					Str("new_pds", pdsEndpoint).
-					Msg("PDS endpoint changed")
-				meta.Host = pdsEndpoint
-				b.XRPC.Host = pdsEndpoint
-				b.ChatRPC.Host = pdsEndpoint
+			// CommSync: only an https PDS on a public address.
+			newHost = commsyncPDSOf(ident.PDSEndpoint())
+			if newHost == "" && ident.PDSEndpoint() != "" {
+				log.Warn().Msg("The DID document names a PDS that the bridge may not use; keeping the old one")
 			}
 		}
 	}
-	err = b.UserLogin.Save(ctx)
+	err = b.saveMeta(ctx, func(meta *UserLoginMetadata) bool {
+		next := current
+		next.RefreshJwt = resp.RefreshJwt
+		next.AccessJwt = resp.AccessJwt
+		if resp.Handle != current.Handle {
+			log.Debug().
+				Str("old_handle", current.Handle).
+				Str("new_handle", resp.Handle).
+				Msg("Handle changed")
+			next.Handle = resp.Handle
+			b.UserLogin.RemoteName = resp.Handle
+			b.UserLogin.RemoteProfile.Username = resp.Handle
+		}
+		// A new struct: a Save on another goroutine never reads a half
+		// written session.
+		meta.Auth = &next
+		if newHost != "" && meta.Host != newHost {
+			log.Debug().
+				Str("old_pds", meta.Host).
+				Str("new_pds", newHost).
+				Msg("PDS endpoint changed")
+			meta.Host = newHost
+		}
+		b.session.set(meta.Host, next.AccessJwt)
+		return true
+	})
 	if err != nil {
 		return fmt.Errorf("failed to save refreshed login: %w", err)
 	}
 	return nil
 }
 
+// withMeta runs fn with the login metadata under metaLock.
+func (b *BlueskyClient) withMeta(fn func(meta *UserLoginMetadata)) {
+	b.metaLock.Lock()
+	defer b.metaLock.Unlock()
+	fn(b.UserLogin.Metadata.(*UserLoginMetadata))
+}
+
+// saveMeta changes the login metadata and saves the login, both under
+// metaLock. fn returns false when it changed nothing; then nothing is
+// saved.
+func (b *BlueskyClient) saveMeta(ctx context.Context, fn func(meta *UserLoginMetadata) bool) error {
+	b.metaLock.Lock()
+	defer b.metaLock.Unlock()
+	if !fn(b.UserLogin.Metadata.(*UserLoginMetadata)) {
+		return nil
+	}
+	return b.UserLogin.Save(ctx)
+}
+
 const PollInterval = 5 * time.Second
 
 func (b *BlueskyClient) nextAccessTokenExpiry() time.Time {
-	parsedJWT, err := jwt.Parse([]byte(b.XRPC.Auth.AccessJwt), jwt.WithVerify(false))
+	parsedJWT, err := jwt.Parse([]byte(b.session.accessToken()), jwt.WithVerify(false))
 	if err != nil {
 		return time.Now().Add(10 * time.Minute)
 	}
@@ -280,27 +358,41 @@ func (b *BlueskyClient) startPolling() {
 // CommSync: the cursor moves only past events that the bridge handled
 // (portal_event_buffer 0 makes QueueRemoteEvent wait for the handler).
 // An event that failed stops the page; the next poll reads it again,
-// and the message id drops what was already stored. A cursor that
-// Bluesky refuses is dropped, and the catch-up pass reads the gap and
-// sets a new cursor.
+// and the message id drops what was already stored. An event that fails
+// in LogEventFailureLimit polls in a row, for a reason that is not a
+// server outage, is skipped: the poll goes on with the other
+// conversations, and a catch-up pass reads the conversation of that event
+// again (logEventGuard). A cursor that Bluesky refuses is dropped, and
+// the catch-up pass reads the gap and sets a new cursor.
 func (b *BlueskyClient) pollOnce(ctx context.Context) error {
 	log := zerolog.Ctx(ctx)
-	meta := b.UserLogin.Metadata.(*UserLoginMetadata)
 	for page := 0; ; page++ {
 		if b.stopped.Load() {
 			return nil
 		}
-		if meta.CursorInvalid {
+		var cursor string
+		var invalid bool
+		b.withMeta(func(meta *UserLoginMetadata) {
+			cursor, invalid = meta.Cursor, meta.CursorInvalid
+		})
+		if invalid {
 			// The catch-up pass sets a new cursor; wait for it.
 			return nil
 		}
-		resp, err := chat.ConvoGetLog(ctx, b.ChatRPC, meta.Cursor)
+		resp, err := chat.ConvoGetLog(ctx, b.ChatRPC, cursor)
 		if err != nil {
-			if meta.Cursor != "" && xrpcStatusOf(err) == 400 {
+			if cursor != "" && xrpcStatusOf(err) == 400 {
 				log.Warn().Str("error_name", xrpcErrorName(err)).Msg("Bluesky refused the log cursor, catching up from the watermark")
-				meta.Cursor = ""
-				meta.CursorInvalid = true
-				if serr := b.UserLogin.Save(ctx); serr != nil {
+				serr := b.saveMeta(ctx, func(meta *UserLoginMetadata) bool {
+					if meta.Cursor != cursor {
+						// A catch-up pass set a new cursor meanwhile.
+						return false
+					}
+					meta.Cursor = ""
+					meta.CursorInvalid = true
+					return true
+				})
+				if serr != nil {
 					log.Err(serr).Msg("Failed to save the dropped cursor")
 				}
 				b.requestCatchUp("log cursor refused")
@@ -309,15 +401,30 @@ func (b *BlueskyClient) pollOnce(ctx context.Context) error {
 			return err
 		}
 		for _, evt := range resp.Logs {
-			if err := b.HandleEvent(ctx, evt); err != nil {
+			err := b.HandleEvent(ctx, evt)
+			if err == nil {
+				b.logGuard.ok(logEventKeyOf(evt))
+				continue
+			}
+			if !b.logGuard.skip(logEventKeyOf(evt), isTransientError(err)) {
 				return err
 			}
+			log.Warn().Err(err).Str("convo_id", logEventConvoOf(evt)).
+				Msg("A log event failed in every recent poll; the poll skips it, and a catch-up pass reads its conversation again")
+			b.requestCatchUp("log event skipped")
 		}
-		if resp.Cursor == nil || *resp.Cursor == meta.Cursor {
+		if resp.Cursor == nil || *resp.Cursor == cursor {
 			return nil
 		}
-		meta.Cursor = *resp.Cursor
-		if err := b.UserLogin.Save(ctx); err != nil {
+		next := *resp.Cursor
+		if err := b.saveMeta(ctx, func(meta *UserLoginMetadata) bool {
+			if meta.Cursor != cursor || meta.CursorInvalid {
+				// A refused cursor or a catch-up pass changed it meanwhile.
+				return false
+			}
+			meta.Cursor = next
+			return true
+		}); err != nil {
 			log.Err(err).Msg("Failed to save updated polling cursor")
 			return err
 		}
@@ -330,6 +437,12 @@ func (b *BlueskyClient) pollOnce(ctx context.Context) error {
 func (b *BlueskyClient) Disconnect() {
 	// CommSync: the stop flag is the first write of a teardown.
 	b.stopped.Store(true)
+	b.catchUpLock.Lock()
+	if b.catchUpRetry != nil {
+		b.catchUpRetry.Stop()
+		b.catchUpRetry = nil
+	}
+	b.catchUpLock.Unlock()
 	stop := b.stopPolling.Swap(nil)
 	if stop != nil {
 		(*stop)()

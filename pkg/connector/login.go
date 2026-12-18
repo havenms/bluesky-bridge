@@ -27,7 +27,6 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/lestrrat-go/jwx/v2/jwt"
 	"github.com/rs/zerolog"
@@ -105,14 +104,13 @@ func parseDIDDoc(doc *any) (*identity.Identity, error) {
 
 func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]string) (*bridgev2.LoginStep, error) {
 	identifier := strings.TrimPrefix(strings.TrimSpace(input["username"]), "@")
-	host := input["domain"]
-	if host == "" {
-		host = commsyncHostOf(ctx, identifier)
-	} else {
-		host = fmt.Sprintf("https://%s", host)
-	}
+	// CommSync: the step has no server field, and a `domain` value that
+	// a caller sends anyway is not read. The server comes from the handle.
+	host := commsyncHostOf(ctx, identifier)
 	cli := &xrpc.Client{
-		Client:    util.RobustHTTPClient(),
+		// CommSync: a client that dials public addresses only
+		// (commsync_net.go): the host comes from the person's handle.
+		Client:    commsyncPublicClient(),
 		Host:      host,
 		UserAgent: &mautrix.DefaultUserAgent,
 	}
@@ -156,7 +154,9 @@ func (p *PasswordLogin) SubmitUserInput(ctx context.Context, input map[string]st
 	if err != nil {
 		return nil, err
 	}
-	pdsEndpoint := ident.PDSEndpoint()
+	// CommSync: only an https PDS on a public address; else the host
+	// that took the sign-in.
+	pdsEndpoint := commsyncPDSOf(ident.PDSEndpoint())
 	if pdsEndpoint == "" {
 		pdsEndpoint = cli.Host
 	} else {
@@ -246,19 +246,24 @@ func commsyncCheckScope(accessJwt string) error {
 }
 
 // commsyncHostOf is the PDS of a handle, or the bsky.social entryway for
-// an email address or a handle that does not resolve. The entryway signs
-// in every account that Bluesky hosts.
+// an email address, a handle that does not resolve, or a PDS that the
+// bridge may not use (not https, or not a public address:
+// commsyncPDSOf). The entryway signs in every account that Bluesky
+// hosts. The handle lookup itself dials public addresses only
+// (commsyncDirectory).
 func commsyncHostOf(ctx context.Context, identifier string) string {
-	const entryway = "https://bsky.social"
 	handle, err := syntax.ParseHandle(identifier)
 	if err != nil {
-		return entryway
+		return commsyncEntryway
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	ident, err := identity.DefaultDirectory().LookupHandle(lookupCtx, handle)
-	if err != nil || ident == nil || ident.PDSEndpoint() == "" {
-		return entryway
+	ident, err := commsyncDirectory.LookupHandle(lookupCtx, handle)
+	if err != nil || ident == nil {
+		return commsyncEntryway
 	}
-	return ident.PDSEndpoint()
+	if pds := commsyncPDSOf(ident.PDSEndpoint()); pds != "" {
+		return pds
+	}
+	return commsyncEntryway
 }

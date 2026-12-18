@@ -34,6 +34,19 @@ package connector
 //     resync and every backfill of the pass finished.
 //  4. One pass per login at a time. A trigger during a pass runs one
 //     more pass after it. Disconnect sets the stop flag first.
+//  5. One conversation never stops the others. The pass resyncs every
+//     changed conversation and keeps the ones that failed: the resync
+//     failed, the backfill failed or did not finish, or the conversation
+//     still has no room after its resync. The watermark waits for a kept
+//     conversation, and the pass runs again after CatchUpRetrySoon. A
+//     conversation that fails for a reason of its own in
+//     ConvoFailureLimit passes in a row is left out with a warning, so
+//     the watermark can move. A failure that is a server outage (the
+//     homeserver or Bluesky is down, a rate limit) never counts toward
+//     that limit: the conversation waits for the servers.
+//  6. A refused getLog cursor comes back from the conversation list of
+//     the pass, also when a conversation failed and also when the login
+//     has no conversation: the live log never waits for the watermark.
 //
 // The bridge database drops a message it already holds (by message id,
 // with aggressive deduplication), so a pass after a crash is safe.
@@ -42,14 +55,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/bluesky-social/indigo/api/chat"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/simplevent"
 )
@@ -66,17 +81,106 @@ const watermarkSkew = 10 * time.Minute
 // lexicon maximum).
 const listPageSize = 100
 
+// ConvoFailureLimit is how many passes in a row one conversation may fail
+// for a reason of its own before a pass leaves it out.
+const ConvoFailureLimit = 3
+
+// CatchUpRetrySoon is the wait before the next pass when a pass kept
+// conversations that failed.
+const CatchUpRetrySoon = time.Minute
+
+// errNoRoom is the failure of a conversation that has no room after its
+// resync: its messages cannot reach the homeserver yet.
+var errNoRoom = errors.New("the conversation has no room")
+
 // pagePause paces two page requests of one pass. Bluesky limits a
 // session that reads fast; a pass never stops early, it only waits.
 var pagePause = 250 * time.Millisecond
 
-// passTracker counts the forward backfills that a pass started and the
-// ones that finished. A pass succeeds only when the two counts match and
+// passTracker counts, per conversation, the forward backfills that a
+// pass started and the ones that finished, and keeps the error of one
+// that failed. A conversation passes only when the two counts match and
 // no backfill failed.
 type passTracker struct {
-	started  atomic.Int64
-	finished atomic.Int64
-	failed   atomic.Bool
+	mu     sync.Mutex
+	convos map[string]*convoBackfill
+}
+
+type convoBackfill struct {
+	started, finished int
+	err               error
+}
+
+func newPassTracker() *passTracker {
+	return &passTracker{convos: map[string]*convoBackfill{}}
+}
+
+func (t *passTracker) of(convoID string) *convoBackfill {
+	c := t.convos[convoID]
+	if c == nil {
+		c = &convoBackfill{}
+		t.convos[convoID] = c
+	}
+	return c
+}
+
+func (t *passTracker) start(convoID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.of(convoID).started++
+}
+
+func (t *passTracker) finish(convoID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.of(convoID).finished++
+}
+
+func (t *passTracker) fail(convoID string, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.of(convoID).err = err
+}
+
+// result is nil when every backfill of the conversation finished.
+func (t *passTracker) result(convoID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c := t.convos[convoID]
+	switch {
+	case c == nil:
+		return nil
+	case c.err != nil:
+		return fmt.Errorf("backfill: %w", c.err)
+	case c.started != c.finished:
+		return fmt.Errorf("a backfill did not finish (%d of %d)", c.finished, c.started)
+	}
+	return nil
+}
+
+// convoVerdict says what a pass does with one conversation that failed.
+type convoVerdict int
+
+const (
+	// convoKept: the watermark waits for it, and the next pass tries again.
+	convoKept convoVerdict = iota
+	// convoLeftOut: it failed in ConvoFailureLimit passes in a row; the
+	// pass leaves it out.
+	convoLeftOut
+)
+
+// judgeFailure counts one failed pass of a conversation in failures and
+// says what the pass does with it. A server outage never counts. PURE.
+func judgeFailure(failures map[string]int, convoID string, err error) convoVerdict {
+	if isTransientError(err) {
+		return convoKept
+	}
+	failures[convoID]++
+	if failures[convoID] >= ConvoFailureLimit {
+		delete(failures, convoID)
+		return convoLeftOut
+	}
+	return convoKept
 }
 
 // requestCatchUp starts a pass, or marks one more pass when a pass runs.
@@ -93,6 +197,26 @@ func (b *BlueskyClient) requestCatchUp(reason string) {
 	b.catchUpRunning = true
 	b.catchUpLock.Unlock()
 	go b.runCatchUps(reason)
+}
+
+// scheduleCatchUpRetry starts one more pass after CatchUpRetrySoon. It
+// keeps one timer per login: a second call before the timer fires
+// changes nothing.
+func (b *BlueskyClient) scheduleCatchUpRetry() {
+	if b.stopped.Load() {
+		return
+	}
+	b.catchUpLock.Lock()
+	defer b.catchUpLock.Unlock()
+	if b.catchUpRetry != nil {
+		return
+	}
+	b.catchUpRetry = time.AfterFunc(CatchUpRetrySoon, func() {
+		b.catchUpLock.Lock()
+		b.catchUpRetry = nil
+		b.catchUpLock.Unlock()
+		b.requestCatchUp("retry of kept conversations")
+	})
 }
 
 func (b *BlueskyClient) runCatchUps(reason string) {
@@ -139,12 +263,13 @@ func lastActivityOf(convo *chat.ConvoDefs_ConvoView) time.Time {
 func (b *BlueskyClient) catchUpOnce(ctx context.Context, reason string) error {
 	log := zerolog.Ctx(ctx)
 	start := time.Now()
-	meta := b.UserLogin.Metadata.(*UserLoginMetadata)
 	var since time.Time
-	if meta.Watermark > 0 {
-		since = time.UnixMilli(meta.Watermark).Add(-watermarkSkew)
-	}
-	tracker := &passTracker{}
+	b.withMeta(func(meta *UserLoginMetadata) {
+		if meta.Watermark > 0 {
+			since = time.UnixMilli(meta.Watermark).Add(-watermarkSkew)
+		}
+	})
+	tracker := newPassTracker()
 	b.pass.Store(tracker)
 	defer b.pass.CompareAndSwap(tracker, nil)
 
@@ -159,42 +284,86 @@ func (b *BlueskyClient) catchUpOnce(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	resynced := 0
+	// A getLog cursor that Bluesky refused is replaced by the newest
+	// conversation rev of the list ("" for a login with no conversation:
+	// getLog then starts from now). The list holds every conversation
+	// that changed before that rev, and the watermark covers a
+	// conversation that fails below, so the live log comes back now and
+	// never waits for the whole pass.
+	if err := b.saveMeta(ctx, func(meta *UserLoginMetadata) bool {
+		if !meta.CursorInvalid {
+			return false
+		}
+		meta.Cursor = maxRev
+		meta.CursorInvalid = false
+		return true
+	}); err != nil {
+		return fmt.Errorf("save the log cursor: %w", err)
+	}
+	if b.catchUpFailures == nil {
+		b.catchUpFailures = map[string]int{}
+	}
+	resynced, kept, leftOut := 0, 0, 0
+	var keptErr error
 	for _, convo := range changed {
 		if b.stopped.Load() {
 			return errors.New("stopped")
 		}
-		res := b.UserLogin.QueueRemoteEvent(b.chatResyncOf(ctx, convo, lastActivityOf(convo)))
-		if !res.Success && !res.Ignored {
-			return fmt.Errorf("resync conversation: %w", resultErr(res))
+		err := b.resyncConvo(ctx, tracker, convo)
+		if err == nil {
+			delete(b.catchUpFailures, convo.Id)
+			resynced++
+			continue
 		}
-		resynced++
+		if judgeFailure(b.catchUpFailures, convo.Id, err) == convoLeftOut {
+			log.Warn().Err(err).Str("chat_id", convo.Id).Int("passes", ConvoFailureLimit).
+				Msg("A conversation failed in every recent catch-up pass; this pass leaves it out")
+			leftOut++
+			continue
+		}
+		log.Debug().Err(err).Str("chat_id", convo.Id).Msg("A conversation failed; the next pass tries it again")
+		kept++
+		keptErr = err
 	}
-	if tracker.failed.Load() || tracker.started.Load() != tracker.finished.Load() {
-		return fmt.Errorf("a conversation backfill did not finish (%d of %d)",
-			tracker.finished.Load(), tracker.started.Load())
+	if kept > 0 {
+		// The watermark waits for the kept conversations.
+		b.scheduleCatchUpRetry()
+		return fmt.Errorf("%d conversations kept for the next pass: %w", kept, keptErr)
 	}
 	if b.stopped.Load() {
 		return errors.New("stopped")
 	}
-	meta.Watermark = start.UnixMilli()
-	// A getLog cursor that Bluesky refused is replaced by the newest
-	// conversation rev of this pass: the log continues from there, and
-	// this pass already read everything before it.
-	if meta.Cursor == "" && meta.CursorInvalid && maxRev != "" {
-		meta.Cursor = maxRev
-		meta.CursorInvalid = false
-	}
-	if err := b.UserLogin.Save(ctx); err != nil {
+	if err := b.saveMeta(ctx, func(meta *UserLoginMetadata) bool {
+		meta.Watermark = start.UnixMilli()
+		return true
+	}); err != nil {
 		return fmt.Errorf("save watermark: %w", err)
 	}
 	log.Info().
 		Str("reason", reason).
 		Int("resynced", resynced).
+		Int("left_out", leftOut).
 		Time("watermark", start).
 		Dur("took", time.Since(start)).
 		Msg("Catch-up pass finished")
 	return nil
+}
+
+// resyncConvo resyncs one conversation and checks that everything of it
+// reached the homeserver: the resync, its room, and its backfills.
+func (b *BlueskyClient) resyncConvo(ctx context.Context, tracker *passTracker, convo *chat.ConvoDefs_ConvoView) error {
+	res := b.UserLogin.QueueRemoteEvent(b.chatResyncOf(ctx, convo, lastActivityOf(convo)))
+	if !res.Success && !res.Ignored {
+		return fmt.Errorf("resync conversation: %w", resultErr(res))
+	}
+	portal, err := b.Main.Bridge.GetExistingPortalByKey(ctx, b.makePortalKey(convo.Id))
+	if err != nil {
+		return fmt.Errorf("read the portal: %w", err)
+	}
+	if portal == nil || portal.MXID == "" {
+		return errNoRoom
+	}
+	return tracker.result(convo.Id)
 }
 
 func (b *BlueskyClient) chatResyncOf(ctx context.Context, convo *chat.ConvoDefs_ConvoView, last time.Time) *simplevent.ChatResync {
@@ -322,4 +491,91 @@ func changedConvosSince(
 			return nil, "", err
 		}
 	}
+}
+
+// isTransientError is true for a failure of the servers, not of one
+// conversation: a network error, a timeout, a rate limit, or a server
+// error of Bluesky or of the homeserver.
+func isTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if code := xrpcStatusOf(err); code == http.StatusTooManyRequests || code >= 500 {
+		return true
+	}
+	var httpErr mautrix.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Response == nil || httpErr.Response.StatusCode == http.StatusTooManyRequests || httpErr.Response.StatusCode >= 500
+	}
+	var respErr mautrix.RespError
+	if errors.As(err, &respErr) {
+		return respErr.StatusCode == http.StatusTooManyRequests || respErr.StatusCode >= 500
+	}
+	return false
+}
+
+// LogEventFailureLimit is how many polls in a row one log event may fail
+// before the poll skips it.
+const LogEventFailureLimit = 3
+
+// logEventGuard counts the polls in a row that failed at the same log
+// event. The poll goroutine uses it; a lock keeps an old poll goroutine
+// that still ends safe.
+type logEventGuard struct {
+	mu    sync.Mutex
+	key   string
+	fails int
+}
+
+// ok clears the count when the event that failed before went through.
+func (g *logEventGuard) ok(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.key == key {
+		g.key, g.fails = "", 0
+	}
+}
+
+// skip counts one failure of the event, and is true when the poll skips
+// it: it failed in LogEventFailureLimit polls in a row, for a reason that
+// is not a server outage. A server outage stops every conversation the
+// same way, so the poll waits for the servers instead.
+func (g *logEventGuard) skip(key string, transient bool) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if transient {
+		return false
+	}
+	if g.key != key {
+		g.key, g.fails = key, 0
+	}
+	g.fails++
+	if g.fails < LogEventFailureLimit {
+		return false
+	}
+	g.key, g.fails = "", 0
+	return true
+}
+
+// logEventKeyOf names one log event: its conversation and its rev.
+func logEventKeyOf(evt *chat.ConvoGetLog_Output_Logs_Elem) string {
+	if m := evt.ConvoDefs_LogCreateMessage; m != nil {
+		return m.ConvoId + "/" + m.Rev
+	}
+	return ""
+}
+
+// logEventConvoOf is the conversation id of one log event, or "".
+func logEventConvoOf(evt *chat.ConvoGetLog_Output_Logs_Elem) string {
+	if m := evt.ConvoDefs_LogCreateMessage; m != nil {
+		return m.ConvoId
+	}
+	return ""
 }
